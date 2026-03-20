@@ -1205,8 +1205,8 @@ def generate_pdf(s, pv, analytics, optimal_portfolio):
             all_d = sorted(set(list(cc15.keys())+list(ct15_.keys())))
             cc_v  = [cc15.get(d,  None) for d in all_d]
             ct_v  = [ct15_.get(d, None) for d in all_d]
-            cc_v2 = pd.Series(cc_v, index=all_d).fillna(method='ffill').values
-            ct_v2 = pd.Series(ct_v, index=all_d).fillna(method='ffill').values
+            cc_v2 = pd.Series(cc_v, index=all_d).ffill().values
+            ct_v2 = pd.Series(ct_v, index=all_d).ffill().values
             ax.plot(all_d, [v/1e5 for v in cc_v2], color='#2E4A7A', linewidth=2, label='Charges')
             ax.plot(all_d, [v/1e5 for v in ct_v2], color='#B22222', linewidth=2, label='Tax')
             ax.set_title("Cumulative Charges & Tax (₹ Lakhs)", fontweight='bold', color='#1B2B4B')
