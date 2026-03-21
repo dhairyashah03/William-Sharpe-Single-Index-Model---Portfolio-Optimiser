@@ -1278,11 +1278,12 @@ def generate_pdf(s, pv, analytics, optimal_portfolio):
     story.append(Paragraph("Shows theoretical tax saving if STCG gains had been deferred to the 12-month LTCG threshold. "
                              "Conservative = gains > ₹10K only. Aggressive = all STCG gains.", NOTE_STYLE))
     from pandas import DataFrame as DF
-    sc2 = compute_ltcg_scenario(s, pd.read_excel(SIM_DATA_FILE, sheet_name='Tax Log', header=1).rename(columns={c:c for c in ['Simulation','Date','Ticker','Holding Type','Gain','Tax']}))
-    # re-load tx properly
     tx_pdf = pd.read_excel(SIM_DATA_FILE, sheet_name='Tax Log')
-    tx_pdf.columns = tx_pdf.iloc[0]; tx_pdf = tx_pdf.iloc[1:].reset_index(drop=True)
-    tx_pdf = tx_pdf[[c for c in tx_pdf.columns if not pd.isna(c)]]
+    # Drop unnamed index columns, use first data row as header
+    tx_pdf = tx_pdf.loc[:, ~tx_pdf.columns.str.contains('^Unnamed')]
+    if tx_pdf.shape[0] > 0:
+        tx_pdf.columns = [str(c).strip() for c in tx_pdf.iloc[0]]
+        tx_pdf = tx_pdf.iloc[1:].reset_index(drop=True)
     tx_pdf.columns = ['Simulation','Date','Ticker','Holding Type','Gain','Tax']
     tx_pdf['Gain'] = pd.to_numeric(tx_pdf['Gain'], errors='coerce')
     tx_pdf['Tax']  = pd.to_numeric(tx_pdf['Tax'],  errors='coerce')
