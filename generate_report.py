@@ -137,7 +137,7 @@ def run_all_simulations():
     print("  STEP 2 — RUNNING 12 BACKTEST SIMULATIONS")
     print("="*60)
 
-    all_results  = []; value_series = {}; charges_all = []; tax_all = []
+    all_results  = []; value_series = {}; charges_all = []; tax_all = []; trade_all = []
     # Storage for analytics extras
     analytics = {
         '15Y_halfyearly': {
@@ -181,6 +181,10 @@ def run_all_simulations():
                     tl = result['tax_log'].copy()
                     tl.insert(0, 'Simulation', sim_key); tax_all.append(tl)
 
+                if 'trade_log' in result and not result['trade_log'].empty:
+                    tr = result['trade_log'].copy()
+                    tr.insert(0, 'Simulation', sim_key); trade_all.append(tr)
+
                 # Save analytics for 15Y halfyearly
                 if is_target:
                     analytics['15Y_halfyearly']['rebalance_log']  = result['rebalance_log']
@@ -195,6 +199,7 @@ def run_all_simulations():
                 all_results.append({'Period': label, 'Frequency': freq.capitalize(), 'Error': str(e)})
 
     df = pd.DataFrame(all_results)
+
     with pd.ExcelWriter(SIM_DATA_FILE, engine="openpyxl") as writer:
         df.to_excel(writer, sheet_name="Summary", index=False)
         if value_series:
@@ -203,7 +208,20 @@ def run_all_simulations():
             pd.concat(charges_all, ignore_index=True).to_excel(writer, sheet_name="Charges Log", index=False)
         if tax_all:
             pd.concat(tax_all, ignore_index=True).to_excel(writer, sheet_name="Tax Log", index=False)
+        if trade_all:
+            pd.concat(trade_all, ignore_index=True).to_excel(writer, sheet_name="Trade Log", index=False)
     print(f"\n  ✓ Simulation data saved: {SIM_DATA_FILE}")
+
+    # Run SIM once on full price history — stored so build_optimal_portfolio
+    # does not repeat it. No try/except — errors surface immediately.
+    print("\n  Running SIM for today's optimal portfolio (once, pre-computed)...")
+    _portfolio, _stats, _cstar = run_sim()
+    analytics['optimal_portfolio_model'] = {
+        'portfolio': _portfolio,
+        'cstar'    : _cstar,
+    }
+    print(f"  ✓ Optimal portfolio: {len(_portfolio)} stocks selected | C*: {_cstar:.8f}")
+
     return df, analytics
 
 
@@ -242,12 +260,39 @@ def load_data():
     ch['Value'] = pd.to_numeric(ch['Value'], errors='coerce')
     ch['Charges'] = pd.to_numeric(ch['Charges'], errors='coerce')
     tx = xf['Tax Log'].copy()
-    tx.columns = tx.iloc[0]; tx = tx.iloc[1:].reset_index(drop=True)
-    tx = tx[[c for c in tx.columns if not pd.isna(c)]]
-    tx.columns = ['Simulation','Date','Ticker','Holding Type','Gain','Tax']
-    tx['Gain'] = pd.to_numeric(tx['Gain'], errors='coerce')
-    tx['Tax']  = pd.to_numeric(tx['Tax'],  errors='coerce')
-    return s, pv, ch, tx
+    # Drop unnamed index columns, promote first data row to header
+    tx = tx.loc[:, ~tx.columns.str.contains('^Unnamed')]
+    if tx.shape[0] > 0 and str(tx.iloc[0, 0]).strip().lower() in ['simulation', 'date', 'nan']:
+        tx.columns = [str(c).strip().lower() for c in tx.iloc[0]]
+        tx = tx.iloc[1:].reset_index(drop=True)
+    # Rename columns robustly based on count
+    n_cols = len(tx.columns)
+    if n_cols == 6:   # old format: simulation, date, ticker, holding_type, gain, tax
+        tx.columns = ['Simulation','Date','Ticker','Holding Type','Gain','Tax']
+        tx['Loss Setoff'] = 0.0
+        tx['Taxable Gain'] = tx['Gain']
+    elif n_cols == 8:  # new format with loss setoff and taxable gain
+        tx.columns = ['Simulation','Date','Ticker','Holding Type','Gain','Loss Setoff','Taxable Gain','Tax']
+    else:
+        # Fallback: use whatever columns exist, rename first 6
+        base = ['Simulation','Date','Ticker','Holding Type','Gain','Tax']
+        tx.columns = base[:n_cols] + list(tx.columns[len(base):])
+        if 'Loss Setoff' not in tx.columns: tx['Loss Setoff'] = 0.0
+        if 'Taxable Gain' not in tx.columns: tx['Taxable Gain'] = tx.get('Gain', 0)
+    for col in ['Gain','Loss Setoff','Taxable Gain','Tax']:
+        tx[col] = pd.to_numeric(tx[col], errors='coerce')
+
+    # Trade log
+    if 'Trade Log' in xf:
+        tr = xf['Trade Log'].copy()
+        tr = tr.loc[:, ~tr.columns.str.contains('^Unnamed')]
+        for c in ['buy_price','qty','amount_invested','sell_price','amount_redeemed','profit_loss','holding_days','tax_paid']:
+            if c in tr.columns:
+                tr[c] = pd.to_numeric(tr[c], errors='coerce')
+    else:
+        tr = pd.DataFrame()
+
+    return s, pv, ch, tx, tr
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -561,14 +606,19 @@ def build_ltcg_scenario(wb, s, tx):
     print("  ✓ LTCG Optimisation Scenario")
 
 
-def build_optimal_portfolio(wb):
+def build_optimal_portfolio(wb, precomp=None):
     ws=wb.create_sheet("Optimal Portfolio"); no_grid(ws)
     today_str=datetime.today().strftime('%d %b %Y')
     for c,w in [(1,3),(2,6),(3,32),(4,14),(5,16),(6,16),(7,14),(8,18),(9,14),(10,14),(11,16),(12,3)]: col_w(ws,c,w)
     hdr(ws,2,2,"OPTIMAL PORTFOLIO — TODAY'S RECOMMENDED ALLOCATION",span=10,bg=NAVY,size=15); row_h(ws,2,40)
     hdr(ws,3,2,f"Sharpe SIM | F&O Universe | Lookback: {LOOKBACK_DAYS}d | Capital: ₹{CAPITAL/1e5:.0f}L | As of: {today_str}",span=10,bg=MID_NAVY,size=11); row_h(ws,3,24)
-    print("    Running SIM for today's optimal portfolio...")
-    portfolio,stats,cstar=run_sim()
+    if precomp is not None:
+        print("    Using pre-computed SIM result (no recalculation needed)...")
+        portfolio = precomp['portfolio']
+        cstar     = precomp['cstar']
+    else:
+        print("    Running SIM for today's optimal portfolio...")
+        portfolio, _, cstar = run_sim()
     print("    Fetching latest prices...")
     tickers=portfolio.index.tolist(); latest_prices={}; price_dates={}
     for ticker in tickers:
@@ -934,6 +984,236 @@ def build_analytics_charts(wb, analytics):
 # ═══════════════════════════════════════════════════════════════════
 # CHARGES & TAX LOG SHEETS
 # ═══════════════════════════════════════════════════════════════════
+
+# ═══════════════════════════════════════════════════════════════════
+# HOLDINGS SUMMARY — ALL 12 SCENARIOS
+# ═══════════════════════════════════════════════════════════════════
+def build_holdings_summary(wb, tr):
+    ws = wb.create_sheet("Holdings Summary")
+    no_grid(ws)
+
+    SIMS = [
+        '15Y_monthly','15Y_quarterly','15Y_halfyearly',
+        '10Y_monthly','10Y_quarterly','10Y_halfyearly',
+        '5Y_monthly', '5Y_quarterly', '5Y_halfyearly',
+        '1Y_monthly', '1Y_quarterly', '1Y_halfyearly',
+    ]
+    SIM_LABELS = {
+        '15Y_monthly'    : '15Y — Monthly Rebalancing',
+        '15Y_quarterly'  : '15Y — Quarterly Rebalancing',
+        '15Y_halfyearly' : '15Y — Half-Yearly Rebalancing',
+        '10Y_monthly'    : '10Y — Monthly Rebalancing',
+        '10Y_quarterly'  : '10Y — Quarterly Rebalancing',
+        '10Y_halfyearly' : '10Y — Half-Yearly Rebalancing',
+        '5Y_monthly'     : '5Y — Monthly Rebalancing',
+        '5Y_quarterly'   : '5Y — Quarterly Rebalancing',
+        '5Y_halfyearly'  : '5Y — Half-Yearly Rebalancing',
+        '1Y_monthly'     : '1Y — Monthly Rebalancing',
+        '1Y_quarterly'   : '1Y — Quarterly Rebalancing',
+        '1Y_halfyearly'  : '1Y — Half-Yearly Rebalancing',
+    }
+
+    COL_HEADERS = [
+        'BUY DATE', 'STOCK NAME', 'ENTRY PRICE (₹)', 'QTY',
+        'AMOUNT INVESTED (₹)',
+        'SELL DATE', 'EXIT PRICE (₹)', 'QTY SOLD',
+        'AMOUNT REDEEMED (₹)', 'P&L (₹)', 'HOLDING DAYS',
+        'TYPE', 'TAX PAID (₹)'
+    ]
+    COL_WIDTHS = [14, 24, 16, 8, 20, 14, 16, 10, 20, 18, 14, 10, 14]
+
+    # Column mapping
+    COL_MAP = {
+        'buy_date': 'buy_date', 'ticker': 'ticker',
+        'buy_price': 'buy_price', 'qty': 'qty',
+        'amount_invested': 'amount_invested',
+        'sell_date': 'sell_date', 'sell_price': 'sell_price',
+        'qty_sold': 'qty', 'amount_redeemed': 'amount_redeemed',
+        'profit_loss': 'profit_loss', 'holding_days': 'holding_days',
+        'holding_type': 'holding_type', 'tax_paid': 'tax_paid',
+    }
+
+    # Title
+    n_cols = len(COL_HEADERS)
+    hdr(ws, 2, 2, "HOLDINGS SUMMARY — COMPLETE TRADE HISTORY (ALL 12 SCENARIOS)",
+        span=n_cols, bg=NAVY, size=14)
+    row_h(ws, 2, 36)
+    hdr(ws, 3, 2,
+        "Shows every buy-sell round trip across all simulations. "
+        "Green rows = profit  |  Red rows = loss  |  "
+        "STCG/STCL = held < 12 months  |  LTCG/LTCL = held >= 12 months",
+        span=n_cols, bg=LIGHT_NAVY, fg=WHITE, size=11)
+    row_h(ws, 3, 28)
+
+    col_w(ws, 1, 3)
+    for ci, w in enumerate(COL_WIDTHS, 2):
+        col_w(ws, ci, w)
+
+    if tr is None or tr.empty:
+        hdr(ws, 5, 2, "NO TRADE DATA AVAILABLE — Re-run simulation to generate trade log",
+            span=n_cols, bg=RED_COL, size=12)
+        print("  ⚠ Holdings Summary — no trade data")
+        return
+
+    cur_row = 5
+
+    for sim in SIMS:
+        sim_data = tr[tr['Simulation'] == sim] if 'Simulation' in tr.columns else pd.DataFrame()
+
+        if sim_data.empty:
+            continue
+
+        # Simulation header
+        ws.merge_cells(start_row=cur_row, start_column=2,
+                       end_row=cur_row, end_column=n_cols+1)
+        sh = ws.cell(row=cur_row, column=2,
+                     value=f"► {SIM_LABELS.get(sim, sim.upper())}   "
+                           f"|  {len(sim_data):,} trades  "
+                           f"|  Total P&L: {fmt_inr(sim_data['profit_loss'].sum())}  "
+                           f"|  Total Tax: {fmt_inr(sim_data['tax_paid'].sum())}")
+        sh.font = Font(name="Calibri Light", bold=True, color=WHITE, size=11)
+        sh.fill = fill(MID_NAVY); sh.alignment = center(); sh.border = thin()
+        row_h(ws, cur_row, 26); cur_row += 1
+
+        # Column headers
+        for ci, h in enumerate(COL_HEADERS, 2):
+            hdr(ws, cur_row, ci, h, bg=LIGHT_NAVY, size=10)
+        row_h(ws, cur_row, 22); cur_row += 1
+
+        # Data rows
+        for ri, (_, row) in enumerate(sim_data.iterrows()):
+            pnl = row.get('profit_loss', 0)
+            is_profit = pd.notna(pnl) and float(pnl) > 0
+            is_loss   = pd.notna(pnl) and float(pnl) < 0
+
+            # Row background: light green for profit, light red for loss
+            if is_profit:
+                row_bg = "E8F8E8"   # light green
+            elif is_loss:
+                row_bg = "FDEDEC"   # light red
+            else:
+                row_bg = WHITE
+
+            # Buy date
+            bd = row.get('buy_date', '')
+            c = ws.cell(row=cur_row, column=2, value=str(bd)[:10] if pd.notna(bd) else '')
+            c.font = font(size=10); c.fill = fill(row_bg); c.border = thin()
+            c.alignment = center()
+
+            # Stock name
+            ticker = str(row.get('ticker', '')).replace('.NS', '')
+            c = ws.cell(row=cur_row, column=3, value=ticker)
+            c.font = Font(name="Calibri Light", bold=True, size=10, color=DARK_GREY)
+            c.fill = fill(row_bg); c.border = thin()
+            c.alignment = Alignment(horizontal='left', vertical='center')
+
+            # Entry price
+            bp = row.get('buy_price', None)
+            c = ws.cell(row=cur_row, column=4,
+                        value=round(float(bp), 2) if pd.notna(bp) else None)
+            c.font = font(size=10); c.fill = fill(row_bg); c.border = thin()
+            c.alignment = center(); c.number_format = '₹#,##0.00'
+
+            # Qty bought
+            qty = row.get('qty', None)
+            c = ws.cell(row=cur_row, column=5,
+                        value=int(qty) if pd.notna(qty) else None)
+            c.font = font(size=10); c.fill = fill(row_bg); c.border = thin()
+            c.alignment = center()
+
+            # Amount invested
+            ai = row.get('amount_invested', None)
+            c = ws.cell(row=cur_row, column=6,
+                        value=round(float(ai), 2) if pd.notna(ai) else None)
+            c.font = font(size=10); c.fill = fill(row_bg); c.border = thin()
+            c.alignment = center(); c.number_format = '₹#,##0'
+
+            # Sell date
+            sd = row.get('sell_date', '')
+            c = ws.cell(row=cur_row, column=7, value=str(sd)[:10] if pd.notna(sd) else '')
+            c.font = font(size=10); c.fill = fill(row_bg); c.border = thin()
+            c.alignment = center()
+
+            # Exit price
+            sp = row.get('sell_price', None)
+            c = ws.cell(row=cur_row, column=8,
+                        value=round(float(sp), 2) if pd.notna(sp) else None)
+            c.font = font(size=10); c.fill = fill(row_bg); c.border = thin()
+            c.alignment = center(); c.number_format = '₹#,##0.00'
+
+            # Qty sold
+            c = ws.cell(row=cur_row, column=9,
+                        value=int(qty) if pd.notna(qty) else None)
+            c.font = font(size=10); c.fill = fill(row_bg); c.border = thin()
+            c.alignment = center()
+
+            # Amount redeemed
+            ar = row.get('amount_redeemed', None)
+            c = ws.cell(row=cur_row, column=10,
+                        value=round(float(ar), 2) if pd.notna(ar) else None)
+            c.font = font(size=10); c.fill = fill(row_bg); c.border = thin()
+            c.alignment = center(); c.number_format = '₹#,##0'
+
+            # P&L — bold, coloured
+            pnl_val = row.get('profit_loss', None)
+            c = ws.cell(row=cur_row, column=11,
+                        value=round(float(pnl_val), 2) if pd.notna(pnl_val) else None)
+            c.font = Font(name="Calibri Light", bold=True, size=10,
+                           color=GREEN if is_profit else RED_COL if is_loss else DARK_GREY)
+            c.fill = fill(row_bg); c.border = thin()
+            c.alignment = center(); c.number_format = '₹#,##0'
+
+            # Holding days
+            hd = row.get('holding_days', None)
+            c = ws.cell(row=cur_row, column=12,
+                        value=int(hd) if pd.notna(hd) else None)
+            c.font = font(size=10); c.fill = fill(row_bg); c.border = thin()
+            c.alignment = center()
+
+            # Holding type — coloured badge
+            ht = str(row.get('holding_type', ''))
+            ht_colors = {
+                'STCG': GREEN,  'LTCG': "1A5276",
+                'STCL': RED_COL,'LTCL': "922B21"
+            }
+            c = ws.cell(row=cur_row, column=13, value=ht)
+            c.font = Font(name="Calibri Light", bold=True, size=10,
+                           color=ht_colors.get(ht, DARK_GREY))
+            c.fill = fill(row_bg); c.border = thin(); c.alignment = center()
+
+            # Tax paid
+            tp = row.get('tax_paid', None)
+            c = ws.cell(row=cur_row, column=14,
+                        value=round(float(tp), 2) if pd.notna(tp) else None)
+            c.font = font(size=10); c.fill = fill(row_bg); c.border = thin()
+            c.alignment = center(); c.number_format = '₹#,##0.00'
+
+            row_h(ws, cur_row, 17)
+            cur_row += 1
+
+        # Summary row for this simulation
+        total_pnl = sim_data['profit_loss'].sum()
+        total_tax = sim_data['tax_paid'].sum()
+        wins      = (sim_data['profit_loss'] > 0).sum()
+        losses    = (sim_data['profit_loss'] < 0).sum()
+        win_rate  = wins / len(sim_data) * 100 if len(sim_data) > 0 else 0
+
+        ws.merge_cells(start_row=cur_row, start_column=2,
+                       end_row=cur_row, end_column=n_cols+1)
+        summary_val = (f"SUMMARY  |  Trades: {len(sim_data):,}  "
+                       f"|  Wins: {wins:,}  Losses: {losses:,}  "
+                       f"Win Rate: {win_rate:.1f}%  "
+                       f"|  Total P&L: {fmt_inr(total_pnl)}  "
+                       f"|  Total Tax: {fmt_inr(total_tax)}")
+        sc = ws.cell(row=cur_row, column=2, value=summary_val)
+        sc.font = Font(name="Calibri Light", bold=True, size=10,
+                        color=GREEN if total_pnl > 0 else RED_COL)
+        sc.fill = fill(LIGHT_BLUE); sc.alignment = center(); sc.border = thin()
+        row_h(ws, cur_row, 22); cur_row += 2
+
+    print("  ✓ Holdings Summary")
+
+
 def build_charges_log(wb, ch):
     ws=wb.create_sheet("Charges Log"); no_grid(ws)
     hdr(ws,1,1,"TRANSACTION CHARGES LOG",span=6,bg=NAVY,size=14); row_h(ws,1,30)
@@ -1279,14 +1559,20 @@ def generate_pdf(s, pv, analytics, optimal_portfolio):
                              "Conservative = gains > ₹10K only. Aggressive = all STCG gains.", NOTE_STYLE))
     from pandas import DataFrame as DF
     tx_pdf = pd.read_excel(SIM_DATA_FILE, sheet_name='Tax Log')
-    # Drop unnamed index columns, use first data row as header
     tx_pdf = tx_pdf.loc[:, ~tx_pdf.columns.str.contains('^Unnamed')]
-    if tx_pdf.shape[0] > 0:
-        tx_pdf.columns = [str(c).strip() for c in tx_pdf.iloc[0]]
+    if tx_pdf.shape[0] > 0 and str(tx_pdf.iloc[0, 0]).strip().lower() in ['simulation','date','nan']:
+        tx_pdf.columns = [str(c).strip().lower() for c in tx_pdf.iloc[0]]
         tx_pdf = tx_pdf.iloc[1:].reset_index(drop=True)
-    tx_pdf.columns = ['Simulation','Date','Ticker','Holding Type','Gain','Tax']
-    tx_pdf['Gain'] = pd.to_numeric(tx_pdf['Gain'], errors='coerce')
-    tx_pdf['Tax']  = pd.to_numeric(tx_pdf['Tax'],  errors='coerce')
+    n_cols = len(tx_pdf.columns)
+    if n_cols == 6:
+        tx_pdf.columns = ['Simulation','Date','Ticker','Holding Type','Gain','Tax']
+    elif n_cols == 8:
+        tx_pdf.columns = ['Simulation','Date','Ticker','Holding Type','Gain','Loss Setoff','Taxable Gain','Tax']
+    else:
+        base = ['Simulation','Date','Ticker','Holding Type','Gain','Tax']
+        tx_pdf.columns = base[:n_cols] + list(tx_pdf.columns[len(base):])
+    for col in ['Gain','Tax']:
+        tx_pdf[col] = pd.to_numeric(tx_pdf[col], errors='coerce')
     sc2 = compute_ltcg_scenario(s, tx_pdf)
     ltcg_hdr=['Period','Freq','Actual CAGR','Conserv CAGR','Aggr CAGR','Tax Saving (Aggr)']
     ltcg_data=[ltcg_hdr]
@@ -1386,7 +1672,7 @@ def main():
     print("\n" + "="*60)
     print("  STEP 3 — BUILDING 13-SHEET EXCEL REPORT")
     print("="*60)
-    s, pv, ch, tx = load_data()
+    s, pv, ch, tx, tr = load_data()
     print(f"  {len(s)} simulations | {len(pv)} dates | {len(ch)} charges | {len(tx)} tax records\n")
 
     wb = Workbook(); wb.remove(wb.active)
@@ -1396,13 +1682,13 @@ def main():
     build_scorecard(wb, s)
     build_rebalancing_impact(wb, s)
     build_cost_analysis(wb, s, tx)
-    build_growth_charts(wb, s, pv)
     build_wealth_comparison(wb, s)
     build_wealth_simulator(wb, s)
     build_ltcg_scenario(wb, s, tx)
-    optimal_portfolio = build_optimal_portfolio(wb)
+    optimal_portfolio = build_optimal_portfolio(wb, precomp=analytics.get('optimal_portfolio_model'))
     build_analytics_charts(wb, analytics)
     build_rebalance_holdings(wb, analytics.get('15Y_halfyearly', {}).get('rebalance_log', []))
+    build_holdings_summary(wb, tr)
     build_charges_log(wb, ch)
     build_tax_log(wb, tx)
 
